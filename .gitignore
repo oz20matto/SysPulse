@@ -1,0 +1,12 @@
+# artefatti di build (rigenerabili: build.sh / make-icon.sh)
+SysPulse.app/
+SysPulse.iconset/
+SysPulse.icns
+icon-1024.png
+make-icon
+
+*.o
+*.dSYM/
+
+# macOS
+.DS_Store
