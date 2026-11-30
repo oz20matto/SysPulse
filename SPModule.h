@@ -1,41 +1,43 @@
 #import <Cocoa/Cocoa.h>
 #import "SPSampler.h"
+#import "SPMemoryView.h"
 
 typedef NS_ENUM(NSInteger, SPModuleKind) {
     SPModuleCPU, SPModuleGPU, SPModuleRAM, SPModuleDisk, SPModuleNetwork, SPModuleSensors, SPModuleBattery,
     SPModuleCount
 };
 
-// Un modulo = un'icona in barra + il contenuto del suo pannello. Legge dal
-// sampler condiviso e tiene il proprio storico per i grafici.
+// One module = one menu-bar icon plus its panel content. It reads from the
+// shared sampler and keeps its own history for the graphs.
 @interface SPModule : NSObject
 - (instancetype)initWithKind:(SPModuleKind)kind sampler:(SPSampler *)sampler;
 @property (readonly) SPModuleKind kind;
-@property (readonly) NSString *key;      // per preferenze e autosave
+@property (readonly) NSString *key;      // for preferences and autosave
 @property (readonly) NSString *title;
 
-- (void)recordSample;                    // aggiunge il campione corrente allo storico
-- (BOOL)hasData;                         // NO → icona nascosta (es. nessuna batteria)
-- (NSImage *)statusImage;                // contenuto del pulsante in barra (template)
+- (void)recordSample;                    // appends the current sample to the history
+- (BOOL)hasData;                         // NO → icon hidden (e.g. no battery)
+- (NSImage *)statusImage;                // contents of the menu-bar button (template)
 
-// soglia di comparsa in barra ("mostra solo sopra X")
-- (double)thresholdValue;                          // valore corrente, stessa unità delle opzioni
+// menu-bar appearance threshold ("show only above X")
+- (double)thresholdValue;                          // current value, same unit as the options
 - (NSArray<NSNumber *> *)thresholdOptions;
-- (BOOL)thresholdInverse;                          // YES = compare SOTTO la soglia (batterie)
-- (NSString *)thresholdLabel:(double)threshold;    // es. "sopra 50%", "sotto 20%"
+- (BOOL)thresholdInverse;                          // YES = appears BELOW the threshold (batteries)
+- (NSString *)thresholdLabel:(double)threshold;    // e.g. "above 50%", "below 20%"
 
-// pannello
+// panel
 - (NSString *)headline;
 - (NSString *)subtitle;
-- (NSArray<NSArray<NSNumber *> *> *)graphSeries;   // nil = nessun grafico
+- (NSArray<NSArray<NSNumber *> *> *)graphSeries;   // nil = no graph
 - (NSArray<NSColor *> *)graphColors;
-- (double)graphMax;                                // 0 = automatica
+- (double)graphMax;                                // 0 = automatic
 - (double)graphMinAutoMax;
 - (NSString *(^)(double))graphFormatter;
-- (NSArray<NSNumber *> *)bars;                     // nil = nessuna barra
+- (NSArray<NSNumber *> *)bars;                     // nil = no bars
 - (NSArray<NSString *> *)barLabels;
 - (NSArray<NSColor *> *)barColors;
 - (NSAttributedString *)detailsForWidth:(CGFloat)width;
+- (SPMemorySnapshot *)memorySnapshot;               // memory module: everything its panel draws
 @end
 
 NSString *SPFormatBytes(double bytes);

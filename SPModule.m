@@ -1,8 +1,8 @@
 #import "SPModule.h"
 
-#define HISTORY 90         // campioni tenuti per il grafico del pannello
-#define STATUS_BARS 8      // campioni mostrati come barrette in barra dei menu
-#define COL_GAP 5          // spazio tra le colonne dei dischi in barra
+#define HISTORY 90         // samples kept for the panel graph
+#define STATUS_BARS 8      // samples shown as bars in the menu bar
+#define COL_GAP 5          // gap between the disk columns in the menu bar
 
 NSString *SPFormatBytes(double b) {
     if (b < 1e6)  return [NSString localizedStringWithFormat:@"%.0f KB", b / 1e3];
@@ -23,20 +23,20 @@ static NSString *deg(double v) { return isnan(v) ? @"—" : [NSString localizedS
 
 static NSString *duration(NSTimeInterval t) {
     long m = (long)(t / 60), d = m / 1440, h = (m % 1440) / 60;
-    if (d) return [NSString stringWithFormat:@"%ld g %ld h", d, h];
+    if (d) return [NSString stringWithFormat:NSLocalizedString(@"%ld d %ld h", nil), d, h];
     if (h) return [NSString stringWithFormat:@"%ld h %ld min", h, m % 60];
     return [NSString stringWithFormat:@"%ld min", m];
 }
 
-// Righe del pannello: @"#Titolo" = intestazione di sezione; @[etichetta, valore]
-// o @[etichetta, valore, colore] (pallino colorato, legenda del grafico).
+// Panel rows: @"#Title" = section header; @[label, value]
+// or @[label, value, color] (colored dot, graph legend).
 static NSAttributedString *detailRows(NSArray *items, CGFloat width) {
     NSMutableAttributedString *out = [NSMutableAttributedString new];
     NSFont *labelFont = [NSFont systemFontOfSize:11], *valueFont = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
     for (NSUInteger i = 0; i < items.count; i++) {
         id it = items[i];
         NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
-        // il campo di testo ha ~2 pt di margine per lato: tab un filo dentro, sennò la riga va a capo/tronca
+        // the text field has ~2 pt of margin per side: tab slightly inside, or the line wraps/truncates
         ps.tabStops = @[[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentRight location:width - 6 options:@{}]];
         ps.lineBreakMode = NSLineBreakByTruncatingTail;
         ps.paragraphSpacing = 2.5;
@@ -61,20 +61,22 @@ static NSAttributedString *detailRows(NSArray *items, CGFloat width) {
     return out;
 }
 
-// Etichetta breve sotto la barra: categoria della periferica, altrimenti
-// l'ultima parola del nome ("Mario’s Magic Trackpad" → "Trackpad").
+// Short label under the bar: peripheral category, otherwise
+// the last word of the name ("My Magic Trackpad" → "Trackpad").
 static NSString *shortDevice(NSDictionary *b) {
-    NSDictionary *cat = @{ @"Keyboard": @"Tastiera", @"Mouse": @"Mouse", @"Trackpad": @"Trackpad",
-                           @"Headphones": @"Cuffie", @"Headset": @"Cuffie", @"InternalBattery": @"Mac" };
+    NSDictionary *cat = @{ @"Keyboard": @"Keyboard", @"Mouse": @"Mouse", @"Trackpad": @"Trackpad",
+                           @"Headphones": @"Headphones", @"Headset": @"Headphones", @"InternalBattery": @"Mac" };
     NSString *c = cat[b[@"category"]];
-    if (c) return c;
+    if (c) return NSLocalizedString(c, nil);
     NSString *last = [b[@"name"] componentsSeparatedByString:@" "].lastObject;
     return last.length ? last : b[@"name"];
 }
 
 @implementation SPModule {
     SPSampler *_s;
-    NSMutableArray<NSMutableArray<NSNumber *> *> *_hist; // una o più serie
+    NSMutableArray<NSMutableArray<NSNumber *> *> *_hist; // one or more series
+    NSMutableArray<NSNumber *> *_swapHist;               // RAM: swap-in bytes/s, emptied when a read fails
+    NSDate *_lastSlow;                                   // RAM: last moment the Mac was waiting on swap
 }
 
 - (instancetype)initWithKind:(SPModuleKind)kind sampler:(SPSampler *)sampler {
@@ -93,8 +95,8 @@ static NSString *shortDevice(NSDictionary *b) {
 }
 
 - (NSString *)title {
-    static NSString *const titles[] = { @"CPU", @"GPU", @"Memoria", @"Disco", @"Rete", @"Sensori", @"Batterie" };
-    return titles[_kind];
+    static NSString *const titles[] = { @"CPU", @"GPU", @"Memory", @"Disk", @"Network", @"Sensors", @"Batteries" };
+    return NSLocalizedString(titles[_kind], nil);
 }
 
 - (NSDictionary *)rootVolume { return _s.volumes.firstObject; }
@@ -106,15 +108,15 @@ static double volumeUsed(NSDictionary *v) {
 
 - (double)rootUsed { return volumeUsed([self rootVolume]); }
 
-// Il disco più pieno: decide la soglia, così un disco esterno quasi pieno fa apparire l'icona.
+// The fullest disk drives the threshold, so a nearly full external disk shows the icon.
 - (double)maxVolumeUsed {
     double m = NAN;
     for (NSDictionary *v in _s.volumes) { double u = volumeUsed(v); if (!isnan(u) && (isnan(m) || u > m)) m = u; }
     return m;
 }
 
-// Etichetta breve di un volume in barra: "SSD" per il disco di avvio,
-// altrimenti la prima parola del nome, al massimo 4 lettere ("Archivio" → "ARCH").
+// Short volume label in the menu bar: "SSD" for the startup disk,
+// otherwise the first word of the name, at most 4 letters ("Archive" → "ARCH").
 static NSString *volumeLabel(NSDictionary *v) {
     if ([v[@"root"] boolValue]) return @"SSD";
     NSString *w = [[v[@"name"] componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" -_."]] firstObject];
@@ -128,7 +130,7 @@ static NSString *volumeLabel(NSDictionary *v) {
     return low;
 }
 
-#pragma mark - storico
+#pragma mark - history
 
 - (void)push:(double)v into:(NSUInteger)i {
     NSMutableArray *h = _hist[i];
@@ -140,7 +142,18 @@ static NSString *volumeLabel(NSDictionary *v) {
     switch (_kind) {
         case SPModuleCPU:     [self push:_s.cpuTotal into:0]; break;
         case SPModuleGPU:     [self push:_s.gpuUtil into:0]; break;
-        case SPModuleRAM:     [self push:_s.memTotal ? (double)_s.memUsed / _s.memTotal : 0 into:0]; break;
+        case SPModuleRAM: {
+            [self push:_s.memTotal ? (double)_s.memUsed / _s.memTotal : 0 into:0];
+            if (isnan(_s.swapInRate)) [_swapHist removeAllObjects]; // a missing rate is not a real 0: drop the frozen history
+            else {
+                if (!_swapHist) _swapHist = [NSMutableArray array];
+                [_swapHist addObject:@(_s.swapInRate)];
+                if (_swapHist.count > HISTORY) [_swapHist removeObjectAtIndex:0];
+                SPMemorySnapshot *m = [self memorySnapshot];
+                if (m.slowNow != SPMemSlowNone) _lastSlow = [NSDate date];
+            }
+            break;
+        }
         case SPModuleDisk:    [self push:_s.diskRead into:0]; [self push:_s.diskWrite into:1]; break;
         case SPModuleNetwork: [self push:_s.netIn into:0]; [self push:_s.netOut into:1]; break;
         case SPModuleSensors: [self push:_s.cpuTemp into:0]; [self push:_s.gpuTemp into:1]; break;
@@ -157,7 +170,7 @@ static NSString *volumeLabel(NSDictionary *v) {
     }
 }
 
-#pragma mark - barra dei menu
+#pragma mark - menu bar
 
 - (NSImage *)statusImage {
     CGFloat H = NSStatusBar.systemStatusBar.thickness;
@@ -170,11 +183,17 @@ static NSString *volumeLabel(NSDictionary *v) {
 
     NSString *label = nil, *value = nil, *ref = @"100%", *line1 = nil, *line2 = nil;
     NSArray<NSNumber *> *bars = nil;
-    NSMutableArray<NSArray<NSString *> *> *cols = nil;   // più colonne etichetta/valore (dischi)
+    NSColor *valueColor = nil;   // set → the image is drawn in color, not as a template
+    NSMutableArray<NSArray<NSString *> *> *cols = nil;   // several label/value columns (disks)
     switch (_kind) {
         case SPModuleCPU: label = @"CPU"; value = pct(_s.cpuTotal); bars = _hist[0]; break;
         case SPModuleGPU: label = @"GPU"; value = pct(_s.gpuUtil); bars = _hist[0]; break;
-        case SPModuleRAM: label = @"RAM"; value = pct(_s.memTotal ? (double)_s.memUsed / _s.memTotal : NAN); bars = _hist[0]; break;
+        case SPModuleRAM: {
+            label = @"RAM"; value = pct(_s.memTotal ? (double)_s.memUsed / _s.memTotal : NAN);
+            SPMemState ramState = self.memorySnapshot.state;   // unknown: template image, no verdict colour
+            valueColor = ramState == SPMemUnknown ? nil : SPMemStateColor(ramState);
+            break;
+        }
         case SPModuleDisk:
             label = @"SSD"; value = pct([self rootUsed]);
             if (_s.volumes.count > 1) {
@@ -196,7 +215,7 @@ static NSString *volumeLabel(NSDictionary *v) {
         default: break;
     }
 
-    // larghezza stabile (stringa di riferimento) per non far "ballare" la barra
+    // stable width (reference string) so the menu bar does not jump
     CGFloat barsW = bars ? STATUS_BARS * 3 + 2 : 0;
     CGFloat textW;
     NSMutableArray<NSNumber *> *colW = nil;
@@ -220,7 +239,7 @@ static NSString *volumeLabel(NSDictionary *v) {
             [[NSColor.blackColor colorWithAlphaComponent:0.18] setFill];
             [[NSBezierPath bezierPathWithRoundedRect:frame xRadius:1.5 yRadius:1.5] fill];
             [NSColor.blackColor setFill];
-            NSUInteger off = STATUS_BARS - barVals.count; // allinea a destra i campioni più recenti
+            NSUInteger off = STATUS_BARS - barVals.count; // right-align the most recent samples
             for (NSUInteger i = 0; i < barVals.count; i++) {
                 double v = fmax(0, fmin(1, barVals[i].doubleValue));
                 NSRectFill(NSMakeRect(x + 1 + (off + i) * 3, by, 2, fmax(1, round(bh * v))));
@@ -239,17 +258,23 @@ static NSString *volumeLabel(NSDictionary *v) {
             [line1 drawAtPoint:NSMakePoint(x, H / 2 - 0.5) withAttributes:ta];
             [line2 drawAtPoint:NSMakePoint(x, H / 2 - 11) withAttributes:ta];
         } else {
-            NSSize ls = [label sizeWithAttributes:la], vs = [value sizeWithAttributes:va];
-            [label drawAtPoint:NSMakePoint(x + (textW - ls.width) / 2, H / 2 + 2.5) withAttributes:la];
-            [value drawAtPoint:NSMakePoint(x + (textW - vs.width) / 2, H / 2 - 11) withAttributes:va];
+            NSDictionary *lla = la, *vva = va;
+            if (valueColor) {
+                NSMutableDictionary *l2 = [la mutableCopy]; l2[NSForegroundColorAttributeName] = NSColor.labelColor; lla = l2;
+                NSMutableDictionary *v2 = [va mutableCopy]; v2[NSForegroundColorAttributeName] = valueColor;
+                v2[NSFontAttributeName] = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightSemibold]; vva = v2;
+            }
+            NSSize ls = [label sizeWithAttributes:lla], vs = [value sizeWithAttributes:vva];
+            [label drawAtPoint:NSMakePoint(x + (textW - ls.width) / 2, H / 2 + 2.5) withAttributes:lla];
+            [value drawAtPoint:NSMakePoint(x + (textW - vs.width) / 2, H / 2 - 11) withAttributes:vva];
         }
         return YES;
     }];
-    img.template = YES;
+    img.template = valueColor == nil;
     return img;
 }
 
-#pragma mark - soglia
+#pragma mark - threshold
 
 - (double)thresholdValue {
     switch (_kind) {
@@ -284,10 +309,11 @@ static NSString *volumeLabel(NSDictionary *v) {
         case SPModuleSensors: v = [NSString stringWithFormat:@"%.0f °C", t]; break;
         default: v = [NSString stringWithFormat:@"%.0f%%", t * 100]; break;
     }
-    return [NSString stringWithFormat:@"%@ %@", self.thresholdInverse ? @"sotto" : @"sopra", v];
+    NSString *fmt = self.thresholdInverse ? NSLocalizedString(@"below %@", nil) : NSLocalizedString(@"above %@", nil);
+    return [NSString stringWithFormat:fmt, v];
 }
 
-#pragma mark - pannello
+#pragma mark - panel
 
 - (NSString *)headline {
     switch (_kind) {
@@ -305,24 +331,24 @@ static NSString *volumeLabel(NSDictionary *v) {
 - (NSString *)subtitle {
     switch (_kind) {
         case SPModuleCPU:
-            return [NSString stringWithFormat:@"%@ · %lu core (%lu efficiency + %lu performance)", _s.chipName,
+            return [NSString stringWithFormat:NSLocalizedString(@"%@ · %lu cores (%lu E + %lu P)", nil), _s.chipName,
                     (unsigned long)_s.coreLoads.count, (unsigned long)_s.eCores, (unsigned long)_s.pCores];
         case SPModuleGPU:
-            return _s.gpuCores > 0 ? [NSString stringWithFormat:@"%@ · %ld core GPU", _s.chipName, (long)_s.gpuCores] : _s.chipName;
+            return _s.gpuCores > 0 ? [NSString stringWithFormat:NSLocalizedString(@"%@ · %ld GPU cores", nil), _s.chipName, (long)_s.gpuCores] : _s.chipName;
         case SPModuleRAM:
-            return [NSString stringWithFormat:@"%@ usati di %@", SPFormatBytes(_s.memUsed), SPFormatBytes(_s.memTotal)];
+            return [NSString stringWithFormat:NSLocalizedString(@"%@ used of %@", nil), SPFormatBytes(_s.memUsed), SPFormatBytes(_s.memTotal)];
         case SPModuleDisk: {
             NSDictionary *v = [self rootVolume];
-            return v ? [NSString stringWithFormat:@"%@ · %@ liberi", v[@"name"], SPFormatBytes([v[@"free"] doubleValue])] : @"";
+            return v ? [NSString stringWithFormat:NSLocalizedString(@"%@ · %@ free", nil), v[@"name"], SPFormatBytes([v[@"free"] doubleValue])] : @"";
         }
         case SPModuleNetwork:
-            if (!_s.netIface.length) return @"Nessuna connessione";
+            if (!_s.netIface.length) return NSLocalizedString(@"No connection", nil);
             return _s.netTunnel ? [NSString stringWithFormat:@"%@ · %@ · VPN %@", _s.netIface, _s.netIP, _s.netTunnel]
                                 : [NSString stringWithFormat:@"%@ · %@", _s.netIface, _s.netIP];
-        case SPModuleSensors: return [NSString stringWithFormat:@"%@ · sensori SMC", _s.chipName];
+        case SPModuleSensors: return [NSString stringWithFormat:NSLocalizedString(@"%@ · SMC sensors", nil), _s.chipName];
         case SPModuleBattery: {
             NSUInteger n = _s.batteries.count;
-            return [NSString stringWithFormat:@"%lu %@", (unsigned long)n, n == 1 ? @"dispositivo" : @"dispositivi"];
+            return [NSString stringWithFormat:n == 1 ? NSLocalizedString(@"%lu device", nil) : NSLocalizedString(@"%lu devices", nil), (unsigned long)n];
         }
         default: return @"";
     }
@@ -341,7 +367,7 @@ static NSString *volumeLabel(NSDictionary *v) {
         case SPModuleGPU: return @[NSColor.systemPurpleColor];
         case SPModuleRAM: return @[NSColor.systemGreenColor];
         case SPModuleSensors: return @[NSColor.systemOrangeColor, NSColor.systemPurpleColor];
-        default: return @[NSColor.systemBlueColor, NSColor.systemRedColor]; // ingresso / uscita
+        default: return @[NSColor.systemBlueColor, NSColor.systemRedColor]; // in / out
     }
 }
 
@@ -353,7 +379,7 @@ static NSString *volumeLabel(NSDictionary *v) {
     }
 }
 
-- (double)graphMinAutoMax { return 100e3; } // rete/disco: scala minima 100 KB/s
+- (double)graphMinAutoMax { return 100e3; } // network/disk: minimum scale 100 KB/s
 
 - (NSString *(^)(double))graphFormatter {
     switch (_kind) {
@@ -395,10 +421,21 @@ static NSString *volumeLabel(NSDictionary *v) {
 }
 
 - (NSArray *)processRows:(BOOL)byCPU {
-    NSMutableArray *rows = [NSMutableArray arrayWithObject:byCPU ? @"#PROCESSI (CPU)" : @"#PROCESSI (MEMORIA)"];
+    NSString *header = byCPU ? NSLocalizedString(@"PROCESSES (CPU)", nil) : NSLocalizedString(@"PROCESSES (MEMORY)", nil);
+    NSMutableArray *rows = [NSMutableArray arrayWithObject:[@"#" stringByAppendingString:header]];
     for (NSDictionary *p in [_s topProcessesByCPU:byCPU count:5])
         [rows addObject:@[p[@"name"], byCPU ? [NSString stringWithFormat:@"%.1f%%", [p[@"cpu"] doubleValue] * 100] : SPFormatBytes([p[@"mem"] doubleValue])]];
     return rows;
+}
+
+- (SPMemorySnapshot *)memorySnapshot {
+    SPMemorySnapshot *m = [SPMemorySnapshot new];
+    m.total = _s.memTotal; m.used = _s.memUsed; m.app = _s.memApp; m.wired = _s.memWired;
+    m.compressed = _s.memCompressed; m.cached = _s.memCached; m.swapUsed = _s.swapUsed; m.swapTotal = _s.swapTotal;
+    m.pressure = _s.memPressure;
+    m.swapInHistory = _kind == SPModuleRAM ? [_swapHist copy] : @[];
+    m.lastSlow = _lastSlow;
+    return m;
 }
 
 - (NSAttributedString *)detailsForWidth:(CGFloat)w {
@@ -406,58 +443,60 @@ static NSString *volumeLabel(NSDictionary *v) {
     SPSampler *s = _s;
     switch (_kind) {
         case SPModuleCPU:
-            [r addObjectsFromArray:@[ @[@"Utente", pct(s.cpuUser)], @[@"Sistema", pct(s.cpuSystem)], @[@"Inattiva", pct(1 - s.cpuTotal)],
-                                      @[@"Carico medio", [NSString localizedStringWithFormat:@"%.2f · %.2f · %.2f", s.load1, s.load5, s.load15]],
-                                      @[@"Temperatura", deg(s.cpuTemp)], @[@"Acceso da", duration(s.uptime)] ]];
+            [r addObjectsFromArray:@[ @[NSLocalizedString(@"User", nil), pct(s.cpuUser)], @[NSLocalizedString(@"System", nil), pct(s.cpuSystem)], @[NSLocalizedString(@"Idle", nil), pct(1 - s.cpuTotal)],
+                                      @[NSLocalizedString(@"Load average", nil), [NSString localizedStringWithFormat:@"%.2f · %.2f · %.2f", s.load1, s.load5, s.load15]],
+                                      @[NSLocalizedString(@"Temperature", nil), deg(s.cpuTemp)], @[NSLocalizedString(@"Uptime", nil), duration(s.uptime)] ]];
             [r addObjectsFromArray:[self processRows:YES]];
             break;
         case SPModuleGPU:
-            [r addObjectsFromArray:@[ @[@"Utilizzo", pct(s.gpuUtil), NSColor.systemPurpleColor], @[@"Renderer", pct(s.gpuRenderer)],
-                                      @[@"Tiler", pct(s.gpuTiler)], @[@"Temperatura", deg(s.gpuTemp)] ]];
+            [r addObjectsFromArray:@[ @[NSLocalizedString(@"Utilization", nil), pct(s.gpuUtil), NSColor.systemPurpleColor], @[@"Renderer", pct(s.gpuRenderer)],
+                                      @[@"Tiler", pct(s.gpuTiler)], @[NSLocalizedString(@"Temperature", nil), deg(s.gpuTemp)] ]];
             break;
         case SPModuleRAM: {
-            static NSString *const levels[] = { @"—", @"Normale", @"Attenzione", @"—", @"Critica" };
+            static NSString *const levels[] = { @"—", @"Normal", @"Warning", @"—", @"Critical" };
             int lv = s.memPressure >= 0 && s.memPressure <= 4 ? s.memPressure : 0;
-            [r addObjectsFromArray:@[ @[@"Usata", SPFormatBytes(s.memUsed), NSColor.systemGreenColor], @[@"App", SPFormatBytes(s.memApp)],
-                                      @[@"Wired", SPFormatBytes(s.memWired)], @[@"Compressa", SPFormatBytes(s.memCompressed)],
-                                      @[@"Cache file", SPFormatBytes(s.memCached)],
-                                      @[@"Swap", s.swapTotal ? [NSString stringWithFormat:@"%@ di %@", SPFormatBytes(s.swapUsed), SPFormatBytes(s.swapTotal)] : @"0"],
-                                      @[@"Pressione", levels[lv]] ]];
+            [r addObjectsFromArray:@[ @[NSLocalizedString(@"Used", nil), SPFormatBytes(s.memUsed), NSColor.systemGreenColor], @[@"App", SPFormatBytes(s.memApp)],
+                                      @[@"Wired", SPFormatBytes(s.memWired)], @[NSLocalizedString(@"Compressed", nil), SPFormatBytes(s.memCompressed)],
+                                      @[NSLocalizedString(@"File cache", nil), SPFormatBytes(s.memCached)],
+                                      @[@"Swap", s.swapTotal ? [NSString stringWithFormat:NSLocalizedString(@"%@ of %@", nil), SPFormatBytes(s.swapUsed), SPFormatBytes(s.swapTotal)] : @"0"],
+                                      @[NSLocalizedString(@"Pressure", nil), NSLocalizedString(levels[lv], nil)] ]];
             [r addObjectsFromArray:[self processRows:NO]];
             break;
         }
         case SPModuleDisk:
-            [r addObjectsFromArray:@[ @[@"Lettura", SPFormatRate(s.diskRead), NSColor.systemBlueColor],
-                                      @[@"Scrittura", SPFormatRate(s.diskWrite), NSColor.systemRedColor],
-                                      @[@"Temperatura SSD", deg(s.ssdTemp)], @"#VOLUMI" ]];
+            [r addObjectsFromArray:@[ @[NSLocalizedString(@"Read", nil), SPFormatRate(s.diskRead), NSColor.systemBlueColor],
+                                      @[NSLocalizedString(@"Write", nil), SPFormatRate(s.diskWrite), NSColor.systemRedColor],
+                                      @[NSLocalizedString(@"SSD temperature", nil), deg(s.ssdTemp)], [@"#" stringByAppendingString:NSLocalizedString(@"VOLUMES", nil)] ]];
             for (NSDictionary *v in s.volumes) {
                 double total = [v[@"total"] doubleValue], free = [v[@"free"] doubleValue];
-                [r addObject:@[v[@"name"], [NSString stringWithFormat:@"%@ liberi di %@ · %.0f%%", SPFormatBytes(free), SPFormatBytes(total), (1 - free / total) * 100]]];
+                [r addObject:@[v[@"name"], [NSString stringWithFormat:NSLocalizedString(@"%@ free of %@ · %.0f%%", nil), SPFormatBytes(free), SPFormatBytes(total), (1 - free / total) * 100]]];
             }
             break;
         case SPModuleNetwork:
             [r addObjectsFromArray:@[ @[@"Download", SPFormatRate(s.netIn), NSColor.systemBlueColor],
                                       @[@"Upload", SPFormatRate(s.netOut), NSColor.systemRedColor],
-                                      @"#DA QUANDO È APERTA SYSPULSE",
-                                      @[@"Scaricati", SPFormatBytes(s.netSessionIn)], @[@"Inviati", SPFormatBytes(s.netSessionOut)],
-                                      @"#CONNESSIONE",
-                                      @[@"Interfaccia", s.netIface.length ? s.netIface : @"—"], @[@"IP locale", s.netIP.length ? s.netIP : @"—"] ]];
+                                      [@"#" stringByAppendingString:NSLocalizedString(@"SINCE SYSPULSE STARTED", nil)],
+                                      @[NSLocalizedString(@"Downloaded", nil), SPFormatBytes(s.netSessionIn)], @[NSLocalizedString(@"Uploaded", nil), SPFormatBytes(s.netSessionOut)],
+                                      [@"#" stringByAppendingString:NSLocalizedString(@"CONNECTION", nil)],
+                                      @[NSLocalizedString(@"Interface", nil), s.netIface.length ? s.netIface : @"—"], @[NSLocalizedString(@"Local IP", nil), s.netIP.length ? s.netIP : @"—"] ]];
             if (s.netTunnel) [r addObject:@[@"VPN / tunnel", s.netTunnel]];
             break;
         case SPModuleSensors:
-            [r addObjectsFromArray:@[ @[@"CPU (media)", deg(s.cpuTemp), NSColor.systemOrangeColor], @[@"CPU (picco)", deg(s.cpuTempMax)],
+            [r addObjectsFromArray:@[ @[NSLocalizedString(@"CPU (average)", nil), deg(s.cpuTemp), NSColor.systemOrangeColor], @[NSLocalizedString(@"CPU (peak)", nil), deg(s.cpuTempMax)],
                                       @[@"GPU", deg(s.gpuTemp), NSColor.systemPurpleColor], @[@"SSD", deg(s.ssdTemp)] ]];
             for (NSUInteger i = 0; i < s.fans.count; i++) {
                 NSDictionary *f = s.fans[i];
-                NSString *name = s.fans.count > 1 ? [NSString stringWithFormat:@"Ventola %lu", (unsigned long)i + 1] : @"Ventola";
+                NSString *name = s.fans.count > 1 ? [NSString stringWithFormat:NSLocalizedString(@"Fan %lu", nil), (unsigned long)i + 1] : NSLocalizedString(@"Fan", nil);
                 [r addObject:@[name, [NSString localizedStringWithFormat:@"%.0f rpm (%.0f–%.0f)", [f[@"rpm"] doubleValue], [f[@"min"] doubleValue], [f[@"max"] doubleValue]]]];
             }
-            [r addObject:@[@"Potenza sistema", isnan(s.power) ? @"—" : [NSString localizedStringWithFormat:@"%.1f W", s.power]]];
+            [r addObject:@[NSLocalizedString(@"System power", nil), isnan(s.power) ? @"—" : [NSString localizedStringWithFormat:@"%.1f W", s.power]]];
             break;
         case SPModuleBattery:
             for (NSDictionary *b in s.batteries)
-                [r addObject:@[b[@"name"], [NSString stringWithFormat:@"%@%%%@", b[@"percent"], [b[@"charging"] boolValue] ? @" · in carica" : @""]]];
-            if (!s.batteries.count) [r addObject:@[@"Nessun dispositivo con batteria", @""]];
+                [r addObject:@[b[@"name"], [b[@"charging"] boolValue]
+                    ? [NSString stringWithFormat:NSLocalizedString(@"%@%% · charging", nil), b[@"percent"]]
+                    : [NSString stringWithFormat:@"%@%%", b[@"percent"]]]];
+            if (!s.batteries.count) [r addObject:@[NSLocalizedString(@"No battery-powered devices", nil), @""]];
             break;
         default: break;
     }

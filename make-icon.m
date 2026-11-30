@@ -1,5 +1,5 @@
-// Disegna l'icona dell'app (1024×1024 PNG): squircle scuro con un'onda "pulse".
-// Uso: ./make-icon.sh
+// Draws the app icon (1024×1024 PNG): dark squircle with a "pulse" wave.
+// Usage: ./make-icon.sh
 #import <Cocoa/Cocoa.h>
 
 int main(int argc, const char **argv) {
@@ -17,7 +17,7 @@ int main(int argc, const char **argv) {
                                                        endingColor:[NSColor colorWithSRGBRed:0.03 green:0.04 blue:0.08 alpha:1]];
         [bg drawInBezierPath:sq angle:-90];
 
-        // barre di sfondo (istogramma CPU)
+        // background bars (CPU histogram)
         CGFloat bw = 56, gap = 30, x0 = 200;
         CGFloat hs[] = { 180, 300, 230, 420, 340, 260, 380, 210 };
         for (int i = 0; i < 8; i++) {
@@ -26,7 +26,7 @@ int main(int argc, const char **argv) {
             [[NSBezierPath bezierPathWithRoundedRect:b xRadius:14 yRadius:14] fill];
         }
 
-        // linea "pulse"
+        // "pulse" line
         NSBezierPath *p = [NSBezierPath bezierPath];
         NSPoint pts[] = { {190, 520}, {380, 520}, {440, 380}, {530, 760}, {610, 300}, {670, 520}, {834, 520} };
         [p moveToPoint:pts[0]];

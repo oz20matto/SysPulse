@@ -1,4 +1,5 @@
 #import "SPSampler.h"
+#import "SPMemoryView.h"
 #import "SPSMC.h"
 #import <mach/mach.h>
 #import <mach/mach_time.h>
@@ -9,14 +10,15 @@
 #import <ifaddrs.h>
 #import <arpa/inet.h>
 #import <libproc.h>
+#import <dlfcn.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/hidsystem/IOHIDEventSystemClient.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 
-// API HID private (stabili da anni, usate anche da powermetrics): servono per la
-// temperatura dell'SSD, che l'SMC su Apple Silicon non espone.
+// Private HID APIs (stable for years, also used by powermetrics): needed for the
+// SSD temperature, which the SMC does not expose on Apple Silicon.
 typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
 IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef);
@@ -24,7 +26,7 @@ int IOHIDEventSystemClientSetMatching(IOHIDEventSystemClientRef, CFDictionaryRef
 IOHIDEventRef IOHIDServiceClientCopyEvent(IOHIDServiceClientRef, int64_t, int32_t, int64_t);
 CFTypeRef IOHIDServiceClientCopyProperty(IOHIDServiceClientRef, CFStringRef);
 double IOHIDEventGetFloatValue(IOHIDEventRef, int32_t);
-// Privata, usata da pmset: 0 = tutte le sorgenti, periferiche Bluetooth incluse.
+// Private, used by pmset: 0 = every source, Bluetooth peripherals included.
 CFTypeRef IOPSCopyPowerSourcesByType(int type);
 #define kSPHIDTemperature 15
 
@@ -36,7 +38,7 @@ static uint64_t sysctlU64(const char *name) {
     return sz == 4 ? (uint32_t)v : v;
 }
 
-// Temperatura plausibile: scarta chiavi a 0, placeholder e letture rotte.
+// Plausible temperature: drop keys at 0, placeholders and broken readings.
 static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
 
 @interface SPSampler ()
@@ -50,6 +52,7 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
 @property (readwrite) NSInteger gpuCores;
 @property (readwrite) uint64_t memTotal, memUsed, memApp, memWired, memCompressed, memCached, swapUsed, swapTotal;
 @property (readwrite) int memPressure;
+@property (readwrite) double swapInRate;
 @property (readwrite) double netIn, netOut;
 @property (readwrite) uint64_t netSessionIn, netSessionOut;
 @property (readwrite, copy) NSString *netIface, *netIP, *netTunnel;
@@ -61,16 +64,19 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
 @end
 
 @implementation SPSampler {
-    // CPU: tick del campione precedente, per core (user, system, idle, nice)
+    // CPU: previous sample's ticks, per core (user, system, idle, nice)
     NSMutableData *_prevTicks;
-    // rete / disco: contatori precedenti
+    // network / disk: previous counters
     uint64_t _prevIn, _prevOut, _prevRead, _prevWrite;
     double _prevNetT, _prevDiskT;
+    // memory: previous paging counters
+    uint64_t _prevSwapIn;
+    double _prevMemT;
     BOOL _haveNet, _haveDisk;
-    // sensori: chiavi SMC scoperte una volta
+    // sensors: SMC keys discovered once
     NSArray<NSString *> *_cpuKeys, *_gpuKeys;
     IOHIDEventSystemClientRef _hid;
-    // processi: tempo CPU precedente per pid
+    // processes: previous CPU time per pid
     NSMutableDictionary<NSNumber *, NSNumber *> *_prevProcCPU;
     double _prevProcT;
     mach_timebase_info_data_t _tb;
@@ -92,8 +98,8 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
         _volumes = @[]; _fans = @[]; _batteries = @[]; _coreLoads = @[];
 
         SPSMC *smc = [SPSMC shared];
-        // Apple Silicon: Tp* = core performance, Te* = core efficiency, Tg* = GPU.
-        // Intel: TC*/TG*. Si tengono solo le chiavi con letture plausibili.
+        // Apple Silicon: Tp* = performance cores, Te* = efficiency cores, Tg* = GPU.
+        // Intel: TC*/TG*. Keep only keys with plausible readings.
         NSMutableArray *cpu = [NSMutableArray array], *gpu = [NSMutableArray array];
         for (NSString *k in [smc floatKeysWithPrefixes:@[@"Tp", @"Te", @"TC"]]) if (plausible([smc read:k])) [cpu addObject:k];
         for (NSString *k in [smc floatKeysWithPrefixes:@[@"Tg", @"TG"]]) if (plausible([smc read:k])) [gpu addObject:k];
@@ -107,7 +113,7 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
 
 - (void)dealloc { if (_hid) CFRelease(_hid); }
 
-#pragma mark - veloci
+#pragma mark - fast
 
 - (void)sampleFast {
     [self sampleCPU];
@@ -136,7 +142,7 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
     }
     [_prevTicks setLength:0]; [_prevTicks appendBytes:info length:bytes];
     vm_deallocate(mach_task_self(), (vm_address_t)info, cnt * sizeof(integer_t));
-    if (!prev) return; // primo campione: solo baseline
+    if (!prev) return; // first sample: baseline only
     self.coreLoads = loads;
     self.cpuUser = st ? (double)su / st : 0;
     self.cpuSystem = st ? (double)ss / st : 0;
@@ -172,9 +178,9 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
 
 - (void)sampleMemory {
     vm_statistics64_data_t vm; mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) != KERN_SUCCESS) return;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) != KERN_SUCCESS) { self.swapInRate = NAN; self.memPressure = -1; return; }
     uint64_t page = vm_kernel_page_size;
-    // Stessi conti di Monitoraggio Attività: usata = app + wired + compressa.
+    // Same accounting as Activity Monitor: used = app + wired + compressed.
     uint64_t app = ((uint64_t)vm.internal_page_count - vm.purgeable_count) * page;
     self.memApp = app;
     self.memWired = (uint64_t)vm.wire_count * page;
@@ -182,17 +188,26 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
     self.memCached = ((uint64_t)vm.external_page_count + vm.purgeable_count) * page;
     self.memUsed = MIN(self.memTotal, app + self.memWired + self.memCompressed);
 
+    double t = nowSec(), dt = t - _prevMemT;
+    if (_prevMemT > 0 && dt > 0.2) {
+        // counters only grow; a smaller value means a reset, read as zero
+        self.swapInRate = vm.swapins >= _prevSwapIn ? (vm.swapins - _prevSwapIn) * (double)page / dt : 0;
+    } else if (_prevMemT <= 0) {
+        self.swapInRate = NAN;
+    }
+    _prevSwapIn = vm.swapins; _prevMemT = t;
+
     struct xsw_usage sw; size_t sz = sizeof sw;
     if (sysctlbyname("vm.swapusage", &sw, &sz, NULL, 0) == 0) { self.swapUsed = sw.xsu_used; self.swapTotal = sw.xsu_total; }
     int lvl = 0; sz = sizeof lvl;
-    self.memPressure = sysctlbyname("kern.memorystatus_vm_pressure_level", &lvl, &sz, NULL, 0) == 0 ? lvl : 1;
+    self.memPressure = sysctlbyname("kern.memorystatus_vm_pressure_level", &lvl, &sz, NULL, 0) == 0 ? lvl : -1;
 }
 
 - (void)sampleNetwork {
     if (!self.netIface.length) [self refreshInterface];
     unsigned int idx = self.netIface.length ? if_nametoindex(self.netIface.UTF8String) : 0;
     if (!idx) { self.netIn = self.netOut = 0; return; }
-    // NET_RT_IFLIST2 dà contatori a 64 bit (getifaddrs li tronca a 32 → wrap a 4 GB).
+    // NET_RT_IFLIST2 gives 64-bit counters (getifaddrs truncates them to 32 → wrap at 4 GB).
     int mib[] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
     size_t len = 0;
     if (sysctl(mib, 6, NULL, &len, NULL, 0) != 0) return;
@@ -223,15 +238,15 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
     NSString *iface = @"";
     NSDictionary *g = CFBridgingRelease(SCDynamicStoreCopyValue(NULL, CFSTR("State:/Network/Global/IPv4")));
     if ([g isKindOfClass:NSDictionary.class] && [g[@"PrimaryInterface"] isKindOfClass:NSString.class]) iface = g[@"PrimaryInterface"];
-    // Con VPN/proxy in modalità TUN l'interfaccia primaria è un tunnel (utun…):
-    // si misura la scheda fisica, che porta tutto il traffico reale.
+    // With a VPN/proxy in TUN mode the primary interface is a tunnel (utun…):
+    // measure the physical NIC, which carries all the real traffic.
     NSString *tunnel = nil;
     if ([iface hasPrefix:@"utun"] || [iface hasPrefix:@"ipsec"] || [iface hasPrefix:@"ppp"]) {
         NSString *phys = [self physicalInterface];
         if (phys) { tunnel = iface; iface = phys; }
     }
     _netTunnel = tunnel;
-    if (![iface isEqualToString:self.netIface]) _haveNet = NO; // interfaccia cambiata: nuova baseline
+    if (![iface isEqualToString:self.netIface]) _haveNet = NO; // interface changed: new baseline
     self.netIface = iface;
     NSString *ip = @"";
     struct ifaddrs *ifs;
@@ -246,7 +261,7 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
     self.netIP = ip;
 }
 
-// Prima scheda en* attiva con un indirizzo IPv4 (Ethernet / Wi-Fi).
+// First active en* NIC with an IPv4 address (Ethernet / Wi-Fi).
 - (NSString *)physicalInterface {
     struct ifaddrs *ifs; NSString *res = nil;
     if (getifaddrs(&ifs) != 0) return nil;
@@ -272,7 +287,7 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
     }
     IOObjectRelease(it);
     double t = nowSec();
-    // un disco che si scollega fa scendere i totali: si salta il campione
+    // a disk that disconnects makes the totals drop: skip the sample
     if (_haveDisk && t > _prevDiskT && rd >= _prevRead && wr >= _prevWrite) {
         self.diskRead = (rd - _prevRead) / (t - _prevDiskT);
         self.diskWrite = (wr - _prevWrite) / (t - _prevDiskT);
@@ -280,7 +295,7 @@ static BOOL plausible(double t) { return !isnan(t) && t > 5 && t < 130; }
     _prevRead = rd; _prevWrite = wr; _prevDiskT = t; _haveDisk = YES;
 }
 
-#pragma mark - sensori
+#pragma mark - sensors
 
 static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
     double sum = 0, mx = NAN; int n = 0;
@@ -298,7 +313,7 @@ static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
     double mx;
     self.cpuTemp = avgMax(smc, _cpuKeys, &mx); self.cpuTempMax = mx;
     self.gpuTemp = avgMax(smc, _gpuKeys, NULL);
-    double p = [smc read:@"PSTR"]; // potenza totale del sistema
+    double p = [smc read:@"PSTR"]; // total system power
     self.power = (!isnan(p) && p > 0 && p < 2000) ? p : NAN;
 
     NSMutableArray *fans = [NSMutableArray array];
@@ -328,7 +343,7 @@ static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
     self.ssdTemp = ssd;
 }
 
-#pragma mark - lenti
+#pragma mark - slow
 
 - (void)sampleSlow {
     [self refreshInterface];
@@ -346,15 +361,15 @@ static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
         NSDictionary *v = [u resourceValuesForKeys:keys error:nil];
         if (![v[NSURLVolumeIsBrowsableKey] boolValue]) continue;
         uint64_t total = [v[NSURLVolumeTotalCapacityKey] unsignedLongLongValue];
-        if (total < 1000000000ULL) continue; // immagini disco/partizioni minuscole
-        // "importante" include lo spazio purgeable (come Finder); se assente, libero puro
+        if (total < 1000000000ULL) continue; // tiny disk images/partitions
+        // "important" includes purgeable space (like Finder); if missing, pure free space
         NSNumber *freeImp = v[NSURLVolumeAvailableCapacityForImportantUsageKey];
         uint64_t freeB = freeImp.longLongValue > 0 ? freeImp.unsignedLongLongValue : [v[NSURLVolumeAvailableCapacityKey] unsignedLongLongValue];
         BOOL root = [u.path isEqualToString:@"/"];
         [vols addObject:@{ @"name": v[NSURLVolumeLocalizedNameKey] ?: u.lastPathComponent, @"total": @(total), @"free": @(MIN(freeB, total)),
                            @"internal": @(root || [v[NSURLVolumeIsInternalKey] boolValue]), @"root": @(root) }];
     }
-    // il disco di avvio per primo
+    // startup disk first
     [vols sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [b[@"root"] compare:a[@"root"]];
     }];
@@ -364,10 +379,10 @@ static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
 - (void)refreshBatteries {
     NSMutableArray *res = [NSMutableArray array];
     NSMutableSet *seen = [NSMutableSet set];
-    // Fonte principale: tutte le sorgenti di alimentazione, periferiche comprese
-    // (tastiere/mouse BLE di terze parti come Logitech o NuPhy). È la stessa di
-    // `pmset -g accps` e del widget Batterie; IOPSCopyPowerSourcesInfo darebbe
-    // solo la batteria interna.
+    // Primary source: every power source, peripherals included
+    // (third-party BLE keyboards and mice too). Same source as
+    // `pmset -g accps` and the Batteries widget; IOPSCopyPowerSourcesInfo would
+    // return only the internal battery.
     CFTypeRef blob = IOPSCopyPowerSourcesByType(0);
     if (!blob) blob = IOPSCopyPowerSourcesInfo();
     if (blob) {
@@ -375,7 +390,7 @@ static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
         for (id ps in list) {
             NSDictionary *d = (__bridge NSDictionary *)IOPSGetPowerSourceDescription(blob, (__bridge CFTypeRef)ps);
             NSNumber *cur = d[@kIOPSCurrentCapacityKey], *max = d[@kIOPSMaxCapacityKey];
-            NSString *name = d[@kIOPSNameKey] ?: @"Batteria";
+            NSString *name = d[@kIOPSNameKey] ?: NSLocalizedString(@"Battery", nil);
             if (!cur || max.intValue <= 0 || [seen containsObject:name]) continue;
             [seen addObject:name];
             [res addObject:@{ @"name": name, @"percent": @(lround(cur.doubleValue * 100 / max.doubleValue)),
@@ -384,8 +399,8 @@ static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
         }
         CFRelease(blob);
     }
-    // Riserva: periferiche Apple che espongono BatteryPercent nell'IORegistry ma
-    // non (ancora) come sorgente di alimentazione.
+    // Fallback: Apple peripherals that expose BatteryPercent in the IORegistry but
+    // not (yet) as a power source.
     for (NSString *cls in @[@"AppleDeviceManagementHIDEventService", @"IOHIDDevice"]) {
         io_iterator_t it;
         if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(cls.UTF8String), &it) != KERN_SUCCESS) continue;
@@ -397,7 +412,7 @@ static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
             IOObjectRelease(o);
             if (![pct isKindOfClass:NSNumber.class] || ![name isKindOfClass:NSString.class] || !name.length || [seen containsObject:name]) continue;
             [seen addObject:name];
-            // bit 1 di BatteryStatusFlags = in carica
+            // bit 1 of BatteryStatusFlags = charging
             BOOL charging = [flags isKindOfClass:NSNumber.class] && (flags.intValue & 0x2);
             [res addObject:@{ @"name": name, @"percent": pct, @"charging": @(charging), @"category": @"" }];
         }
@@ -406,7 +421,7 @@ static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
     self.batteries = res;
 }
 
-#pragma mark - processi
+#pragma mark - processes
 
 - (NSArray<NSDictionary *> *)topProcessesByCPU:(BOOL)byCPU count:(NSUInteger)n {
     int cnt = proc_listallpids(NULL, 0);
@@ -423,7 +438,7 @@ static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
         if (pid <= 0) continue;
         struct proc_taskinfo ti;
         if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti) != sizeof ti) continue;
-        // su Apple Silicon i tempi sono in tick mach, non nanosecondi
+        // on Apple Silicon times are in mach ticks, not nanoseconds
         double cpuNs = (double)(ti.pti_total_user + ti.pti_total_system) * _tb.numer / _tb.denom;
         nextCPU[@(pid)] = @(cpuNs);
         double rate = 0;
@@ -431,14 +446,89 @@ static double avgMax(SPSMC *smc, NSArray<NSString *> *keys, double *maxOut) {
         if (haveRate && prev && cpuNs >= prev.doubleValue) rate = (cpuNs - prev.doubleValue) / (dt * 1e9);
         uint64_t mem = ti.pti_resident_size;
         struct rusage_info_v4 ru;
-        if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ru) == 0) mem = ru.ri_phys_footprint; // = colonna "Memoria"
+        if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ru) == 0) mem = ru.ri_phys_footprint; // = "Memory" column
         char name[2 * MAXCOMLEN + 1] = {0};
         proc_name(pid, name, sizeof name);
-        [rows addObject:@{ @"name": name[0] ? @(name) : [NSString stringWithFormat:@"pid %d", pid], @"cpu": @(rate), @"mem": @(mem) }];
+        // proc_name stops at 32 bytes and can cut a multibyte character in half; @(name) is then nil.
+        NSString *procName = [NSString stringWithUTF8String:name];
+        if (!procName.length) procName = [NSString stringWithFormat:@"pid %d", pid];
+        [rows addObject:@{ @"name": procName, @"cpu": @(rate), @"mem": @(mem) }];
     }
     _prevProcCPU = nextCPU; _prevProcT = t;
     NSString *key = byCPU ? @"cpu" : @"mem";
     [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [b[key] compare:a[key]]; }];
+    return [rows subarrayWithRange:NSMakeRange(0, MIN(n, rows.count))];
+}
+
+// The outermost "X.app" in a path: a browser's helpers live inside its own .app.
+static NSString *outerBundle(NSString *path) {
+    NSRange r = [path rangeOfString:@".app/"];
+    if (r.location == NSNotFound) return [path hasSuffix:@".app"] ? path : nil;
+    return [path substringToIndex:r.location + 4];
+}
+
+// Installed apps: the file name (Finder's; CFBundleDisplayName can be shorter).
+// Any other bundle: CFBundleDisplayName, else CFBundleName, else the file name,
+// from the unlocalized Info.plist, trimmed and non-empty. Cached per path —
+// topAppsByMemory: runs every second, and only on the main thread.
+static NSString *bundleAppName(NSString *bundle) {
+    static NSMutableDictionary *cache;
+    if (!cache) cache = [NSMutableDictionary new];
+    NSString *name = cache[bundle];
+    if (name) return name;
+    name = bundle.lastPathComponent.stringByDeletingPathExtension;
+    if (!SPIsUserAppPath(bundle)) {
+        NSDictionary *info = [NSBundle bundleWithPath:bundle].infoDictionary;
+        for (NSString *key in @[@"CFBundleDisplayName", @"CFBundleName"]) {
+            NSString *s = [info[key] isKindOfClass:NSString.class] ? [info[key] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
+            if (s.length) { name = s; break; }
+        }
+    }
+    cache[bundle] = name;
+    return name;
+}
+
+static NSString *pidPath(pid_t pid) {
+    char buf[PROC_PIDPATHINFO_MAXSIZE];
+    return proc_pidpath(pid, buf, sizeof buf) > 0 ? @(buf) : nil;
+}
+
+- (NSArray<NSDictionary *> *)topAppsByMemory:(NSUInteger)n {
+    // Same call Activity Monitor uses to tie a WebKit page or an XPC service to its app; looked up at run time.
+    static pid_t (*responsible)(pid_t);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ responsible = (pid_t (*)(pid_t))dlsym(RTLD_DEFAULT, "responsibility_get_pid_responsible_for_pid"); });
+    int cnt = proc_listallpids(NULL, 0);
+    if (cnt <= 0) return @[];
+    NSMutableData *buf = [NSMutableData dataWithLength:sizeof(pid_t) * (cnt + 64)];
+    cnt = proc_listallpids(buf.mutableBytes, (int)buf.length);
+    const pid_t *pids = buf.bytes;
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *apps = [NSMutableDictionary dictionary];
+    for (int i = 0; i < cnt; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+        struct rusage_info_v4 ru;
+        if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ru) != 0) continue;
+        uint64_t mem = ru.ri_phys_footprint;
+        pid_t owner = responsible ? responsible(pid) : pid;
+        if (owner <= 0) owner = pid;
+        NSString *bundle = outerBundle(pidPath(owner) ?: @"");
+        if (!bundle && owner != pid) bundle = outerBundle(pidPath(pid) ?: @"");
+        NSString *name;
+        if (bundle) name = bundleAppName(bundle);
+        else {
+            char nm[2 * MAXCOMLEN + 1] = {0};
+            proc_name(owner, nm, sizeof nm);
+            if (!nm[0]) proc_name(pid, nm, sizeof nm);
+            NSString *utf = [NSString stringWithUTF8String:nm];
+            name = utf.length ? utf : [NSString stringWithFormat:@"pid %d", pid];
+        }
+        NSString *key = bundle ?: name;
+        NSMutableDictionary *e = apps[key];
+        if (!e) { e = [@{ @"name": name, @"mem": @0ULL } mutableCopy]; if (bundle) e[@"path"] = bundle; apps[key] = e; }
+        e[@"mem"] = @([e[@"mem"] unsignedLongLongValue] + mem);
+    }
+    NSArray *rows = [apps.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [b[@"mem"] compare:a[@"mem"]]; }];
     return [rows subarrayWithRange:NSMakeRange(0, MIN(n, rows.count))];
 }
 

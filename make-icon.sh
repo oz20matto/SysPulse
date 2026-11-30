@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Genera SysPulse.icns dall'icona disegnata in make-icon.m (niente dipendenze esterne).
+# Build SysPulse.icns from the icon drawn in make-icon.m (no external dependencies).
 set -e
 cd "$(dirname "$0")"
 clang -fobjc-arc -framework Cocoa -o make-icon make-icon.m

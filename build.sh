@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Compila SysPulse e crea il bundle SysPulse.app (menu-bar only).
+# Build SysPulse and create the SysPulse.app bundle (menu-bar only).
 set -e
 cd "$(dirname "$0")"
 
@@ -26,38 +26,46 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>LSUIElement</key>             <true/>
   <key>NSPrincipalClass</key>        <string>NSApplication</string>
   <key>NSHumanReadableCopyright</key><string>Ozon LLP · ozonllp.com</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>en</string>
+    <string>it</string>
+  </array>
 </dict>
 </plist>
 PLIST
 
-# -mmacosx-version-min deve combaciare con LSMinimumSystemVersion del plist
-# (13.0: SMAppService per l'avvio all'accesso).
+# -mmacosx-version-min must match the plist's LSMinimumSystemVersion
+# (13.0: SMAppService for launch at login).
 clang -fobjc-arc -O2 -Wall -mmacosx-version-min=13.0 \
   -framework Cocoa -framework IOKit -framework SystemConfiguration -framework ServiceManagement \
   -o "$MACOS/SysPulse" \
-  main.m SPAppDelegate.m SPModule.m SPSampler.m SPSMC.m SPViews.m
+  main.m SPAppDelegate.m SPModule.m SPMemoryView.m SPSampler.m SPSMC.m SPViews.m
 
 [ -f SysPulse.icns ] || ./make-icon.sh
 cp SysPulse.icns "$RES/SysPulse.icns"
+rm -rf "$RES/en.lproj" "$RES/it.lproj"
+cp -R en.lproj it.lproj "$RES/"
 
-# Firma: riusa un certificato locale stabile se c'è (lo stesso di BrightSync),
-# altrimenti ad-hoc. SysPulse non chiede permessi TCC, quindi va bene anche ad-hoc.
-IDENTITY="${SYSPULSE_SIGN_IDENTITY:-BrightSync Self-Signed}"
-if security find-identity 2>/dev/null | grep -q "$IDENTITY"; then
-  codesign --force --sign "$IDENTITY" "$APP" >/dev/null 2>&1 && echo "firmato con \"$IDENTITY\""
+# Signing: use the local certificate named in SYSPULSE_SIGN_IDENTITY if it is in the keychain,
+# otherwise ad-hoc. SysPulse does not ask for TCC permissions, so ad-hoc is fine too.
+IDENTITY="${SYSPULSE_SIGN_IDENTITY:-}"
+if [ -n "$IDENTITY" ] && security find-identity 2>/dev/null | grep -qF "$IDENTITY"; then
+  codesign --force --sign "$IDENTITY" "$APP" >/dev/null 2>&1 && echo "signed with \"$IDENTITY\""
 else
   codesign --force --sign - "$APP" >/dev/null 2>&1 || true
-  echo "firma ad-hoc"
+  echo "ad-hoc signature"
 fi
 
 echo "OK -> $APP"
 
-# Installa/aggiorna la copia in /Applications (in-place, poi riavvia se girava).
-# --install la crea la prima volta.
+# Install/update the copy in /Applications (in place, then relaunch if it was running).
+# --install creates it the first time.
 if [ -d "/Applications/SysPulse.app" ] || [ "$1" = "--install" ]; then
   WAS_RUNNING=$(pgrep -x SysPulse >/dev/null && echo yes || echo no)
   pkill -x SysPulse 2>/dev/null || true; sleep 0.4
   mkdir -p "/Applications/SysPulse.app"
-  rsync -a --delete "$APP/" "/Applications/SysPulse.app/" && echo "aggiornata /Applications/SysPulse.app"
-  if [ "$WAS_RUNNING" = "yes" ] || [ "$1" = "--install" ]; then open "/Applications/SysPulse.app"; echo "avviata"; fi
+  rsync -a --delete "$APP/" "/Applications/SysPulse.app/" && echo "updated /Applications/SysPulse.app"
+  if [ "$WAS_RUNNING" = "yes" ] || [ "$1" = "--install" ]; then open "/Applications/SysPulse.app"; echo "launched"; fi
 fi

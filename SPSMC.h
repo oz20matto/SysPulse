@@ -1,12 +1,12 @@
 #import <Foundation/Foundation.h>
 
-// Lettura dei sensori dell'SMC (temperature, ventole, potenza) via IOKit.
-// Solo lettura: niente helper privilegiato, niente scrittura (controllo ventole).
+// Read SMC sensors (temperatures, fans, power) via IOKit.
+// Read only: no privileged helper, no writes (fan control).
 @interface SPSMC : NSObject
 + (instancetype)shared;
 @property (readonly) BOOL isOpen;
-// Chiavi float presenti sul Mac che iniziano con uno dei prefissi (es. @"Tp").
+// Float keys present on this Mac that start with one of the prefixes (e.g. @"Tp").
 - (NSArray<NSString *> *)floatKeysWithPrefixes:(NSArray<NSString *> *)prefixes;
-// Valore della chiave, NAN se assente o illeggibile.
+// Key value, NAN if missing or unreadable.
 - (double)read:(NSString *)key;
 @end

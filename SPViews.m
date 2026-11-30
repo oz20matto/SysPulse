@@ -23,7 +23,7 @@
     [NSGraphicsContext saveGraphicsState];
     [frame addClip];
 
-    // griglia orizzontale a metà
+    // horizontal grid at mid-height
     NSBezierPath *grid = [NSBezierPath bezierPath];
     [grid moveToPoint:NSMakePoint(NSMinX(r), NSMidY(r))]; [grid lineToPoint:NSMakePoint(NSMaxX(r), NSMidY(r))];
     CGFloat dash[] = { 2, 3 }; [grid setLineDash:dash count:2 phase:0];
@@ -65,7 +65,7 @@
     NSUInteger n = self.values.count;
     if (!n) return;
     CGFloat labelH = self.labels.count ? 11 : 0, gap = 3;
-    CGFloat w = fmin(56, (NSWidth(self.bounds) - gap * (n - 1)) / n); // poche barre: non a tutta larghezza
+    CGFloat w = fmin(56, (NSWidth(self.bounds) - gap * (n - 1)) / n); // few bars: not full width
     CGFloat h = NSHeight(self.bounds) - labelH;
     NSDictionary *la = @{ NSFontAttributeName: [NSFont systemFontOfSize:8 weight:NSFontWeightMedium],
                           NSForegroundColorAttributeName: NSColor.secondaryLabelColor };

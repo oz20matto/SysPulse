@@ -1,50 +1,56 @@
 #import <Foundation/Foundation.h>
 
-// Raccoglie tutte le metriche del sistema. Le letture sono divise per costo:
-//   sampleFast    → CPU, GPU, RAM, rete, disco (ogni tick)
-//   sampleSensors → temperature, ventole, potenza (SMC + HID)
-//   sampleSlow    → volumi, interfaccia di rete, batterie
-// I valori assenti sono NAN (double) o -1 (interi).
+// Collects every system metric. Readings are split by cost:
+//   sampleFast    → CPU, GPU, RAM, network, disk (every tick)
+//   sampleSensors → temperatures, fans, power (SMC + HID)
+//   sampleSlow    → volumes, network interface, batteries
+// Missing values are NAN (double) or -1 (integers).
 @interface SPSampler : NSObject
 
 - (void)sampleFast;
 - (void)sampleSensors;
 - (void)sampleSlow;
-// Processi più pesanti (solo quelli leggibili senza privilegi: i propri).
-// Ogni voce: @{ @"name", @"cpu" (0..N core), @"mem" (byte) }.
+// Heaviest processes (only those readable without privileges: our own).
+// Each entry: @{ @"name", @"cpu" (0..N cores), @"mem" (bytes) }.
 - (NSArray<NSDictionary *> *)topProcessesByCPU:(BOOL)byCPU count:(NSUInteger)n;
+// Memory per app, as Activity Monitor groups it: helpers, renderers and XPC services
+// are added to the app responsible for them. Each entry: @{ @"name", @"mem", @"path" (app bundle, may be absent) }.
+- (NSArray<NSDictionary *> *)topAppsByMemory:(NSUInteger)n;
 
 // CPU (0..1)
 @property (readonly) double cpuTotal, cpuUser, cpuSystem;
-@property (readonly) NSArray<NSNumber *> *coreLoads;   // nell'ordine dei core logici
-@property (readonly) NSUInteger eCores, pCores;        // i core E vengono prima
+@property (readonly) NSArray<NSNumber *> *coreLoads;   // in logical-core order
+@property (readonly) NSUInteger eCores, pCores;        // E-cores come first
 @property (readonly) double load1, load5, load15;
 @property (readonly) NSTimeInterval uptime;
 
-// GPU (0..1, NAN se non disponibile)
-@property (readonly, copy) NSString *chipName;         // es. "Apple M4"
-@property (readonly) NSInteger gpuCores;               // -1 se ignoto
+// GPU (0..1, NAN if unavailable)
+@property (readonly, copy) NSString *chipName;         // e.g. "Apple M4"
+@property (readonly) NSInteger gpuCores;               // -1 if unknown
 @property (readonly) double gpuUtil, gpuRenderer, gpuTiler;
 
 // RAM (byte)
 @property (readonly) uint64_t memTotal, memUsed, memApp, memWired, memCompressed, memCached, swapUsed, swapTotal;
-@property (readonly) int memPressure;                  // 1 normale, 2 attenzione, 4 critica
+@property (readonly) int memPressure;                  // 1 normal, 2 warning, 4 critical
+// What you actually feel: bytes/s read back from swap (apps waiting on the disk).
+// NAN until the second sample.
+@property (readonly) double swapInRate;
 
-// Rete (byte/s e byte dall'avvio dell'app)
+// Network (bytes/s and bytes since the app launched)
 @property (readonly) double netIn, netOut;
 @property (readonly) uint64_t netSessionIn, netSessionOut;
 @property (readonly, copy) NSString *netIface, *netIP;
-@property (readonly, copy) NSString *netTunnel;        // tunnel VPN attivo (nil se nessuno)
+@property (readonly, copy) NSString *netTunnel;        // active VPN tunnel (nil if none)
 
-// Disco (byte/s); volumi: @{ @"name", @"total", @"free", @"internal" }
+// Disk (bytes/s); volumes: @{ @"name", @"total", @"free", @"internal" }
 @property (readonly) double diskRead, diskWrite;
 @property (readonly) NSArray<NSDictionary *> *volumes;
 
-// Sensori (°C, W); ventole: @{ @"rpm", @"min", @"max" }
+// Sensors (°C, W); fans: @{ @"rpm", @"min", @"max" }
 @property (readonly) double cpuTemp, cpuTempMax, gpuTemp, ssdTemp, power;
 @property (readonly) NSArray<NSDictionary *> *fans;
 
-// Batterie: @{ @"name", @"percent", @"charging", @"category" (Keyboard/Mouse/Trackpad/…) }
+// Batteries: @{ @"name", @"percent", @"charging", @"category" (Keyboard/Mouse/Trackpad/…) }
 @property (readonly) NSArray<NSDictionary *> *batteries;
 
 @end

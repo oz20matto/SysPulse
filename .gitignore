@@ -1,4 +1,4 @@
-# artefatti di build (rigenerabili: build.sh / make-icon.sh)
+# build artifacts (can be regenerated: build.sh / make-icon.sh)
 SysPulse.app/
 SysPulse.iconset/
 SysPulse.icns

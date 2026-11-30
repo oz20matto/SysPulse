@@ -6,24 +6,27 @@
 
 #define PANEL_W 300
 #define MARGIN  14
+// The memory panel follows Tokenmaxxing: 360 wide, 16 margins, its own header, no footer.
+#define MEM_W   360
+#define MEM_M   16
 
 static NSString *const kIntervalKey = @"interval";
 static NSString *const kLoginAskedKey = @"loginItemConfigured";
 static NSString *enabledKey(SPModule *m) { return [@"enabled." stringByAppendingString:m.key]; }
-// 0 (o assente) = sempre visibile; altrimenti compare solo oltre la soglia
+// 0 (or missing) = always visible; otherwise it appears only past the threshold
 static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppendingString:m.key]; }
-// dopo l'ultimo superamento l'icona resta questo tempo: niente sfarfallio sul confine
+// after the last crossing the icon stays this long: no flicker on the boundary
 #define THRESHOLD_HOLD 10.0
 
 @interface SPAppDelegate ()
 @property (strong) SPSampler *sampler;
 @property (strong) NSArray<SPModule *> *modules;
 @property (strong) NSMutableDictionary<NSString *, NSStatusItem *> *items;
-@property (strong) NSMutableDictionary<NSString *, NSNumber *> *lastAbove; // ultimo superamento soglia (uptime)
-@property (strong) NSStatusItem *fallbackItem;   // compare solo se tutti i moduli sono nascosti
+@property (strong) NSMutableDictionary<NSString *, NSNumber *> *lastAbove; // last threshold crossing (uptime)
+@property (strong) NSStatusItem *fallbackItem;   // appears only when every module is hidden
 @property (strong) NSTimer *timer;
 @property (assign) NSUInteger tickCount;
-// pannello (uno solo, riusato per il modulo cliccato)
+// panel (a single one, reused for the clicked module)
 @property (strong) NSPopover *popover;
 @property (strong) SPModule *shown;
 @property (strong) NSVisualEffectView *fx;
@@ -32,6 +35,7 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
 @property (strong) SPGraphView *graph;
 @property (strong) SPBarsView *barsView;
 @property (strong) NSTextField *details;
+@property (strong) SPMemoryView *memView;   // the memory module draws its own panel
 @property (strong) NSBox *separator;
 @property (strong) NSButton *gearButton, *activityButton;
 @end
@@ -49,12 +53,12 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
     for (NSInteger k = 0; k < SPModuleCount; k++) [mods addObject:[[SPModule alloc] initWithKind:k sampler:self.sampler]];
     self.modules = mods;
 
-    // La barra aggiunge le icone nuove a SINISTRA: si creano al contrario per
-    // avere CPU · GPU · RAM · Disco · Rete · Sensori · Batterie da sinistra a destra.
+    // The menu bar inserts new icons on the LEFT: create them in reverse so
+    // CPU · GPU · RAM · Disk · Network · Sensors · Batteries run left to right.
     self.items = [NSMutableDictionary dictionary];
     self.lastAbove = [NSMutableDictionary dictionary];
-    // Icona di riserva (a destra del gruppo): con tutti i moduli sotto soglia o
-    // nascosti, resta comunque un modo per aprire le impostazioni.
+    // Fallback icon (to the right of the group): when every module is under the
+    // threshold or hidden, there is still a way to open settings.
     self.fallbackItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     self.fallbackItem.autosaveName = @"SysPulse.fallback";
     NSImage *glyph = [NSImage imageWithSystemSymbolName:@"waveform.path.ecg" accessibilityDescription:@"SysPulse"];
@@ -81,7 +85,7 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
     [self tick];
 }
 
-#pragma mark - campionamento
+#pragma mark - sampling
 
 - (NSTimeInterval)interval {
     double v = [[NSUserDefaults standardUserDefaults] doubleForKey:kIntervalKey];
@@ -92,7 +96,7 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
     [self.timer invalidate];
     self.timer = [NSTimer timerWithTimeInterval:self.interval target:self selector:@selector(tick) userInfo:nil repeats:YES];
     self.timer.tolerance = 0.1;
-    [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes]; // aggiorna anche coi menu aperti
+    [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes]; // keeps updating while menus are open
 }
 
 - (void)tick {
@@ -116,7 +120,7 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
             if (m.thresholdInverse ? v <= th : v >= th) self.lastAbove[m.key] = @(now);
             NSNumber *last = self.lastAbove[m.key];
             want = last && now - last.doubleValue < THRESHOLD_HOLD;
-            // col pannello aperto l'icona resta: è il suo punto di ancoraggio
+            // with the panel open the icon stays: it is the anchor point
             if (self.popover.isShown && self.shown == m) want = YES;
         }
         if (it.visible != want) it.visible = want;
@@ -127,7 +131,7 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
     if (self.popover.isShown) [self refreshPanel];
 }
 
-#pragma mark - pannello
+#pragma mark - panel
 
 - (NSTextField *)label:(CGFloat)size weight:(NSFontWeight)w secondary:(BOOL)sec {
     NSTextField *l = [NSTextField labelWithString:@""];
@@ -163,15 +167,29 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
     self.details.maximumNumberOfLines = 0;
     [self.content addSubview:self.details];
 
+    self.memView = [[SPMemoryView alloc] initWithFrame:NSZeroRect];
+    self.memView.explained = [[NSUserDefaults standardUserDefaults] boolForKey:@"ram.explained"];
+    __weak typeof(self) weakSelf = self;
+    self.memView.onToggle = ^{
+        [[NSUserDefaults standardUserDefaults] setBool:weakSelf.memView.explained forKey:@"ram.explained"];
+        [weakSelf refreshPanel];
+    };
+    self.memView.onQuit = ^(NSDictionary *app) { [weakSelf confirmQuit:app]; };
+    self.memView.onGear = ^(NSRect r) {
+        [[weakSelf settingsMenu] popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMinX(r), NSMaxY(r) + 4) inView:weakSelf.memView];
+    };
+    self.memView.onActivity = ^{ [weakSelf openActivityMonitor:nil]; };
+    [self.content addSubview:self.memView];
+
     self.separator = [[NSBox alloc] initWithFrame:NSZeroRect];
     self.separator.boxType = NSBoxSeparator;
     [self.content addSubview:self.separator];
 
-    self.gearButton = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:@"Impostazioni"]
+    self.gearButton = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"gearshape" accessibilityDescription:NSLocalizedString(@"Settings", nil)]
                                          target:self action:@selector(gearClicked:)];
     self.gearButton.bordered = NO;
     [self.content addSubview:self.gearButton];
-    self.activityButton = [NSButton buttonWithTitle:@"Monitoraggio Attività" target:self action:@selector(openActivityMonitor:)];
+    self.activityButton = [NSButton buttonWithTitle:NSLocalizedString(@"Activity Monitor", nil) target:self action:@selector(openActivityMonitor:)];
     self.activityButton.bezelStyle = NSBezelStyleRounded;
     self.activityButton.controlSize = NSControlSizeSmall;
     self.activityButton.font = [NSFont systemFontOfSize:11];
@@ -189,6 +207,41 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
     SPModule *m = self.shown;
     if (!m) return;
     CGFloat w = PANEL_W - 2 * MARGIN, y = 12;
+
+    BOOL mem = m.kind == SPModuleRAM;
+    for (NSView *v in @[self.titleLabel, self.headlineLabel, self.subtitleLabel, self.details]) v.hidden = mem;
+    self.memView.hidden = !mem;
+    if (mem) {
+        self.graph.hidden = self.barsView.hidden = YES;
+        SPMemorySnapshot *snap = m.memorySnapshot;
+        NSArray *apps = [self.sampler topAppsByMemory:5];
+        // The X is only for a bundle that is open. Path stays as the sampler read it.
+        NSMutableSet<NSString *> *running = [NSMutableSet set];
+        for (NSRunningApplication *ra in NSWorkspace.sharedWorkspace.runningApplications) {
+            NSString *p = ra.bundleURL.path;
+            if (p) [running addObject:p];
+        }
+        NSMutableArray *marked = [NSMutableArray arrayWithCapacity:apps.count];
+        for (NSDictionary *a in apps) {
+            NSString *p = a[@"path"];
+            if (p && [running containsObject:p]) {
+                NSMutableDictionary *c = [a mutableCopy];
+                c[@"running"] = @YES;
+                [marked addObject:c];
+            } else [marked addObject:a];
+        }
+        snap.processes = marked;
+        snap.chip = [self.sampler.chipName stringByReplacingOccurrencesOfString:@"Apple " withString:@""];
+        self.memView.snapshot = snap;
+        CGFloat mw = MEM_W - 2 * MEM_M;
+        CGFloat h = [self.memView heightForWidth:mw];
+        self.memView.frame = NSMakeRect(MEM_M, 0, mw, h);
+        [self.memView setNeedsDisplay:YES];
+        for (NSView *v in @[self.separator, self.gearButton, self.activityButton]) v.hidden = YES;
+        NSSize size = NSMakeSize(MEM_W, h + 4);
+        if (!NSEqualSizes(self.popover.contentSize, size)) self.popover.contentSize = size;
+        return;
+    }
 
     self.titleLabel.stringValue = m.title;
     self.headlineLabel.stringValue = m.headline;
@@ -225,11 +278,16 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
 
     NSAttributedString *txt = [m detailsForWidth:w];
     self.details.attributedStringValue = txt;
-    // misura del campo stesso (include i suoi margini), non della sola stringa
+    // size of the field itself (includes its margins), not of the string alone
     CGFloat h = ceil([self.details.cell cellSizeForBounds:NSMakeRect(0, 0, w, CGFLOAT_MAX)].height);
     self.details.frame = NSMakeRect(MARGIN, y, w, h);
     y += h + 14;
+    [self layoutFooterFrom:y];
+}
 
+- (void)layoutFooterFrom:(CGFloat)y {
+    for (NSView *v in @[self.separator, self.gearButton, self.activityButton]) v.hidden = NO;
+    CGFloat w = PANEL_W - 2 * MARGIN;
     self.separator.frame = NSMakeRect(MARGIN, y, w, 1);
     y += 9;
     self.gearButton.frame = NSMakeRect(MARGIN - 2, y, 22, 22);
@@ -254,12 +312,13 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
         if (same) return;
     }
     self.shown = m;
+    [self.memView resetTransientState];
     [self refreshPanel];
     [self.popover showRelativeToRect:sender.bounds ofView:sender preferredEdge:NSRectEdgeMinY];
     [self.popover.contentViewController.view.window makeKeyWindow];
 }
 
-#pragma mark - impostazioni
+#pragma mark - settings
 
 - (void)gearClicked:(NSButton *)sender { [self popSettingsMenuIn:sender]; }
 
@@ -270,40 +329,40 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
 - (NSMenu *)settingsMenu {
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
-    NSMenuItem *head = [menu addItemWithTitle:@"Mostra in barra" action:nil keyEquivalent:@""];
+    NSMenuItem *head = [menu addItemWithTitle:NSLocalizedString(@"Show in menu bar", nil) action:nil keyEquivalent:@""];
     head.enabled = NO;
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     for (SPModule *m in self.modules) {
         BOOL on = [d objectForKey:enabledKey(m)] ? [d boolForKey:enabledKey(m)] : YES;
         double th = [d doubleForKey:thresholdKey(m)];
-        NSString *mode = !on ? @"nascosto" : th > 0 ? [@"solo " stringByAppendingString:[m thresholdLabel:th]] : @"sempre";
-        if (on && !m.hasData) mode = [mode stringByAppendingString:@", nessun dato"];
+        NSString *mode = !on ? NSLocalizedString(@"hidden", nil) : th > 0 ? [NSString stringWithFormat:NSLocalizedString(@"only %@", nil), [m thresholdLabel:th]] : NSLocalizedString(@"always", nil);
+        if (on && !m.hasData) mode = [NSString stringWithFormat:NSLocalizedString(@"%@, no data", nil), mode];
         NSMenuItem *it = [menu addItemWithTitle:[NSString stringWithFormat:@"%@ — %@", m.title, mode] action:nil keyEquivalent:@""];
         it.indentationLevel = 1;
         it.state = on ? (th > 0 ? NSControlStateValueMixed : NSControlStateValueOn) : NSControlStateValueOff;
 
-        // sottomenu: tag = modo (-1 nascosto, 0 sempre, >0 indice soglia + 1)
+        // submenu: tag = mode (-1 hidden, 0 always, >0 threshold index + 1)
         NSMenu *sub = [NSMenu new];
         sub.autoenablesItems = NO;
-        NSMenuItem *always = [sub addItemWithTitle:@"Sempre" action:@selector(setModuleMode:) keyEquivalent:@""];
+        NSMenuItem *always = [sub addItemWithTitle:NSLocalizedString(@"Always", nil) action:@selector(setModuleMode:) keyEquivalent:@""];
         always.tag = 0; always.state = on && th <= 0 ? NSControlStateValueOn : NSControlStateValueOff;
         [sub addItem:NSMenuItem.separatorItem];
         NSArray *opts = m.thresholdOptions;
         for (NSUInteger i = 0; i < opts.count; i++) {
-            NSString *t = [@"Solo " stringByAppendingString:[m thresholdLabel:[opts[i] doubleValue]]];
+            NSString *t = [NSString stringWithFormat:NSLocalizedString(@"Only %@", nil), [m thresholdLabel:[opts[i] doubleValue]]];
             NSMenuItem *o = [sub addItemWithTitle:t action:@selector(setModuleMode:) keyEquivalent:@""];
             o.tag = (NSInteger)i + 1;
             o.state = on && fabs(th - [opts[i] doubleValue]) < 1e-9 ? NSControlStateValueOn : NSControlStateValueOff;
         }
         [sub addItem:NSMenuItem.separatorItem];
-        NSMenuItem *hide = [sub addItemWithTitle:@"Nascosto" action:@selector(setModuleMode:) keyEquivalent:@""];
+        NSMenuItem *hide = [sub addItemWithTitle:NSLocalizedString(@"Hidden", nil) action:@selector(setModuleMode:) keyEquivalent:@""];
         hide.tag = -1; hide.state = on ? NSControlStateValueOff : NSControlStateValueOn;
         for (NSMenuItem *x in sub.itemArray) { x.target = self; x.representedObject = m; }
         it.submenu = sub;
     }
     [menu addItem:NSMenuItem.separatorItem];
 
-    NSMenuItem *freq = [menu addItemWithTitle:@"Aggiorna ogni" action:nil keyEquivalent:@""];
+    NSMenuItem *freq = [menu addItemWithTitle:NSLocalizedString(@"Update every", nil) action:nil keyEquivalent:@""];
     NSMenu *sub = [NSMenu new];
     for (NSNumber *s in @[@1, @2, @5]) {
         NSMenuItem *it = [sub addItemWithTitle:[NSString stringWithFormat:@"%@ s", s] action:@selector(setIntervalFromMenu:) keyEquivalent:@""];
@@ -312,14 +371,14 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
     }
     freq.submenu = sub;
 
-    NSMenuItem *login = [menu addItemWithTitle:@"Avvia all'accesso" action:@selector(toggleLogin:) keyEquivalent:@""];
+    NSMenuItem *login = [menu addItemWithTitle:NSLocalizedString(@"Launch at login", nil) action:@selector(toggleLogin:) keyEquivalent:@""];
     login.target = self;
     login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:NSMenuItem.separatorItem];
 
-    NSMenuItem *am = [menu addItemWithTitle:@"Apri Monitoraggio Attività" action:@selector(openActivityMonitor:) keyEquivalent:@""];
+    NSMenuItem *am = [menu addItemWithTitle:NSLocalizedString(@"Open Activity Monitor", nil) action:@selector(openActivityMonitor:) keyEquivalent:@""];
     am.target = self;
-    NSMenuItem *quit = [menu addItemWithTitle:@"Esci da SysPulse" action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenuItem *quit = [menu addItemWithTitle:NSLocalizedString(@"Quit SysPulse", nil) action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
 
     return menu;
@@ -351,12 +410,12 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
     if (err) NSLog(@"SysPulse: login item: %@", err);
 }
 
-// Prima esecuzione: un monitor di sistema serve sempre, quindi si attiva l'avvio
-// all'accesso una volta sola. Se poi lo si spegne dal menu, resta spento.
+// First launch: a system monitor is always useful, so enable launch
+// at login once. If it is later turned off from the menu, it stays off.
 - (void)configureLoginItemOnce {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     if ([d boolForKey:kLoginAskedKey]) return;
-    // solo dalla copia installata: una build di prova non deve finire tra gli elementi di login
+    // only from the installed copy: a test build must not end up in login items
     if (![NSBundle.mainBundle.bundlePath hasPrefix:@"/Applications/"]) return;
     NSError *err = nil;
     if ([SMAppService.mainAppService registerAndReturnError:&err]) [d setBool:YES forKey:kLoginAskedKey];
@@ -367,6 +426,16 @@ static NSString *thresholdKey(SPModule *m) { return [@"threshold." stringByAppen
     [self.popover close];
     NSURL *u = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.ActivityMonitor"];
     if (u) [NSWorkspace.sharedWorkspace openApplicationAtURL:u configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+}
+
+#pragma mark - quit an app (memory panel)
+
+// The panel already asked, in the row. Quit the normal way (like ⌘Q): the app can still ask to save. Never forced.
+- (void)confirmQuit:(NSDictionary *)app {
+    if (!SPMemCanQuit(app)) return;
+    for (NSRunningApplication *ra in NSWorkspace.sharedWorkspace.runningApplications)
+        if ([ra.bundleURL.path isEqualToString:app[@"path"]]) [ra terminate];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self refreshPanel]; });
 }
 
 @end

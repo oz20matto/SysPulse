@@ -1,7 +1,7 @@
 #import "SPSMC.h"
 #import <IOKit/IOKitLib.h>
 
-// Strutture del protocollo AppleSMC (selector 2 = kSMCHandleYPCEvent).
+// AppleSMC protocol structures (selector 2 = kSMCHandleYPCEvent).
 typedef struct { char major, minor, build, reserved; uint16_t release; } SMCVers;
 typedef struct { uint16_t version, length; uint32_t cpuPLimit, gpuPLimit, memPLimit; } SMCPLimit;
 typedef struct { uint32_t dataSize; uint32_t dataType; char dataAttributes; } SMCKeyInfo;
@@ -20,7 +20,7 @@ static NSString *fourccString(uint32_t k) {
 
 @implementation SPSMC {
     io_connect_t _conn;
-    NSMutableDictionary<NSString *, NSValue *> *_info; // chiave → SMCKeyInfo (cache)
+    NSMutableDictionary<NSString *, NSValue *> *_info; // key → SMCKeyInfo (cache)
     NSArray<NSString *> *_allKeys;
 }
 
